@@ -1,0 +1,302 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// ENUMS
+// ============================================
+
+enum UserRole {
+  OWNER
+  SUBSCRIBER
+}
+
+enum TradeMode {
+  PAPER
+  LIVE
+}
+
+enum OptionType {
+  CALL
+  PUT
+}
+
+enum TradeStatus {
+  ENTRY
+  EXITED
+  CANCELED
+}
+
+enum ExitResult {
+  GAINER
+  BREAKEVEN
+  LOSS
+  RUNNER
+  MAJORITY_EXIT
+}
+
+// ============================================
+// USERS
+// ============================================
+
+model User {
+  id                String    @id @default(cuid())
+  email             String    @unique
+  password          String
+  name              String
+  role              UserRole  @default(SUBSCRIBER)
+  subscriptionTier  String    @default("free") // free, pro, enterprise
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  discordAccounts   DiscordAccount[]
+  alpacaCredentials AlpacaCredential[]
+  channelSubs       ChannelSubscription[]
+  exitStrategies    ExitStrategy[]
+  trades            Trade[]
+  tradeExits        TradeExit[]
+
+  @@index([email])
+  @@index([subscriptionTier])
+}
+
+// ============================================
+// DISCORD INTEGRATION
+// ============================================
+
+model DiscordAccount {
+  id                String    @id @default(cuid())
+  userId            String    @unique
+  discordId         String    @unique
+  discordUsername   String
+  accessToken       String    @db.Text // encrypted
+  refreshToken      String    @db.Text // encrypted
+  expiresAt         DateTime
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model ChannelSubscription {
+  id                String    @id @default(cuid())
+  userId            String
+  discordServerId   String
+  discordChannelId  String    @unique
+  channelName       String
+  enabled           Boolean   @default(true)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([discordChannelId])
+}
+
+// ============================================
+// ALPACA INTEGRATION
+// ============================================
+
+model AlpacaCredential {
+  id                String    @id @default(cuid())
+  userId            String    @unique
+  apiKey            String    @db.Text // encrypted
+  apiSecret         String    @db.Text // encrypted
+  accountId         String?
+  mode              String    @default("paper") // paper or live
+  isVerified        Boolean   @default(false)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// ============================================
+// EXIT STRATEGIES (User-Defined)
+// ============================================
+
+model ExitStrategy {
+  id                    String    @id @default(cuid())
+  userId                String
+  strategyName          String
+  description           String    @db.Text
+  targetProfitPercent   Decimal   @db.Decimal(5, 2) // e.g., 50.00 = 50%
+  stopLossPercent       Decimal   @db.Decimal(5, 2) // e.g., -10.00 = -10%
+  riskPerTradePercent   Decimal   @db.Decimal(5, 2)
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, strategyName])
+  @@index([userId])
+}
+
+// ============================================
+// TRADES (ENTRIES)
+// ============================================
+
+model Trade {
+  id                String    @id @default(cuid())
+  userId            String
+  channelId         String
+  discordMessageId  String    @unique
+  
+  // Trade Details
+  ticker            String
+  expirationDate    DateTime
+  strikePrice       Decimal   @db.Decimal(10, 2)
+  optionType        OptionType
+  entryPrice        Decimal   @db.Decimal(10, 4)
+  entryStrategy     String
+  quantity          Int
+  alertMentions     String?
+  rawMessage        String    @db.Text // store original Discord message
+  
+  // Mode
+  mode              TradeMode @default(PAPER)
+  
+  // Status
+  status            TradeStatus @default(ENTRY)
+  
+  // Exit Link
+  exitId            String?   @unique
+  
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  exit              TradeExit? @relation("TradeToExit")
+
+  @@index([userId])
+  @@index([ticker])
+  @@index([mode])
+  @@index([status])
+  @@index([createdAt])
+}
+
+// ============================================
+// TRADE EXITS
+// ============================================
+
+model TradeExit {
+  id                String    @id @default(cuid())
+  tradeId           String    @unique
+  userId            String
+  channelId         String
+  discordMessageId  String    @unique
+  
+  exitPrice         Decimal   @db.Decimal(10, 4)
+  exitStrategy      String
+  exitResult        ExitResult
+  
+  // Calculated Fields
+  pnl               Decimal   @db.Decimal(12, 2) // absolute P&L in dollars
+  pnlPercent        Decimal   @db.Decimal(10, 2) // percentage P&L
+  
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  trade             Trade     @relation("TradeToExit", fields: [tradeId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([tradeId])
+  @@index([createdAt])
+}
+
+// ============================================
+// ANALYTICS (Denormalized for Performance)
+// ============================================
+
+model TradeAnalytics {
+  id                String    @id @default(cuid())
+  userId            String
+  mode              TradeMode
+  month             DateTime  @db.Date
+  
+  totalTrades       Int       @default(0)
+  winningTrades     Int       @default(0)
+  losingTrades      Int       @default(0)
+  breakevenTrades   Int       @default(0)
+  
+  winRate           Decimal   @db.Decimal(5, 2) @default(0)
+  totalPnl          Decimal   @db.Decimal(12, 2) @default(0)
+  avgWin            Decimal   @db.Decimal(12, 2) @default(0)
+  avgLoss           Decimal   @db.Decimal(12, 2) @default(0)
+  bestTrade         Decimal   @db.Decimal(12, 2) @default(0)
+  worstTrade        Decimal   @db.Decimal(12, 2) @default(0)
+  
+  updatedAt         DateTime  @updatedAt
+
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, mode, month])
+  @@index([userId])
+  @@index([mode])
+}
+
+// ============================================
+// STRATEGY STATISTICS (Per Strategy Performance)
+// ============================================
+
+model StrategyStats {
+  id                String    @id @default(cuid())
+  userId            String
+  strategyName      String
+  mode              TradeMode
+  
+  totalTrades       Int       @default(0)
+  winningTrades     Int       @default(0)
+  winRate           Decimal   @db.Decimal(5, 2)
+  avgProfit         Decimal   @db.Decimal(12, 2)
+  bestTrade         Decimal   @db.Decimal(12, 2)
+  worstTrade        Decimal   @db.Decimal(12, 2)
+  
+  updatedAt         DateTime  @updatedAt
+
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, strategyName, mode])
+  @@index([userId])
+  @@index([strategyName])
+}
+
+// ============================================
+// STRATEGY CONFIDENCE SCORING
+// ============================================
+
+model StrategyConfidence {
+  id                    String    @id @default(cuid())
+  userId                String    @unique
+  strategyName          String
+  
+  paperTrades           Int       @default(0)
+  paperWinRate          Decimal   @db.Decimal(5, 2) @default(0)
+  
+  liveTrades            Int       @default(0)
+  liveWinRate           Decimal   @db.Decimal(5, 2) @default(0)
+  
+  readyForLiveThreshold Int       @default(10) // min paper trades
+  recommended           Boolean   @default(false)
+  
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
